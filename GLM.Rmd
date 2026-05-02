@@ -1,0 +1,1328 @@
+---
+title: "GLM"
+author: "YAHYA Mohamed Yahya"
+date: "2025-02-04"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+# Packages utiles
+library(ggplot2)
+library(pROC)
+
+
+```
+
+# Introduction au données (exploitation de données )
+
+```{r}
+#Lire la base de données et afficher les 6 premières lignes
+df <- read.csv("C:/Users/Hp/Downloads/CNC_Cardio_Vasc_Data.csv", sep=";", dec=".", header=TRUE)
+head(df)
+```
+
+```{r}
+# ============================================================
+# Cellule 1 : Vérification initiale de la base
+# ============================================================
+
+# Dimensions de la base
+dim(df)
+
+# Noms des variables
+names(df)
+
+# Structure des variables
+str(df)
+
+# Aperçu des premières lignes
+head(df)
+
+# Résumé statistique global
+summary(df)
+
+# Nombre de valeurs manquantes par variable
+colSums(is.na(df))
+
+# Distribution de la variable cible CV
+table(df$CV)
+
+# Distribution en pourcentage de CV
+round(prop.table(table(df$CV)) * 100, 2)
+```
+
+```{r}
+# ============================================================
+# Cellule 2 : Préparation de la base de modélisation
+# ============================================================
+
+# Créer une copie propre de la base sans l'identifiant ID
+df_model <- df[, c("IMC", "Age", "AtcdFam", "Tabac", "PAS", "LDL", "Adiposite", "CV")]
+
+# Transformer AtcdFam en variable factorielle
+df_model$AtcdFam <- factor(df_model$AtcdFam,
+                           levels = c("Absent", "Present"))
+
+# Garder CV numérique pour glm, mais créer aussi une version factorielle
+df_model$CV_factor <- factor(df_model$CV,
+                             levels = c(0, 1),
+                             labels = c("Absence", "Presence"))
+
+# Vérifier la structure après préparation
+str(df_model)
+
+# Vérifier les modalités de AtcdFam
+table(df_model$AtcdFam)
+
+# Vérifier la distribution de CV après préparation
+table(df_model$CV)
+table(df_model$CV_factor)
+
+# Vérifier les premières lignes
+head(df_model)
+
+```
+
+```{r}
+# ============================================================
+# Cellule 3 : Analyse descriptive selon la variable cible CV
+# ============================================================
+
+# Variables quantitatives à décrire
+vars_quant <- c("IMC", "Age", "Tabac", "PAS", "LDL", "Adiposite")
+
+# Résumés descriptifs par groupe CV = 0 et CV = 1
+desc_by_cv <- aggregate(
+  df_model[, vars_quant],
+  by = list(CV = df_model$CV),
+  FUN = function(x) c(
+    Moyenne = mean(x),
+    Ecart_type = sd(x),
+    Mediane = median(x),
+    Min = min(x),
+    Max = max(x)
+  )
+)
+
+# Afficher le tableau descriptif
+desc_by_cv
+
+# Tableau croisé entre les antécédents familiaux et CV
+tab_atcd_cv <- table(df_model$AtcdFam, df_model$CV)
+tab_atcd_cv
+
+# Pourcentages par ligne : parmi Absent/Present, quelle proportion CV=0 ou CV=1
+round(prop.table(tab_atcd_cv, margin = 1) * 100, 2)
+
+# Pourcentages par colonne : parmi CV=0/CV=1, quelle proportion AtcdFam Absent/Present
+round(prop.table(tab_atcd_cv, margin = 2) * 100, 2)
+
+```
+
+```{r}
+# ============================================================
+# Cellule 3 bis : Tableau descriptif lisible des variables quantitatives selon CV
+# ============================================================
+
+# Variables quantitatives
+vars_quant <- c("IMC", "Age", "Tabac", "PAS", "LDL", "Adiposite")
+
+# Fonction descriptive
+resume_var <- function(x) {
+  c(
+    Moyenne = round(mean(x), 3),
+    Ecart_type = round(sd(x), 3),
+    Mediane = round(median(x), 3),
+    Min = round(min(x), 3),
+    Max = round(max(x), 3)
+  )
+}
+
+# Tableau descriptif par groupe CV
+desc_quant_cv <- by(
+  df_model[, vars_quant],
+  df_model$CV,
+  function(data_groupe) {
+    t(sapply(data_groupe, resume_var))
+  }
+)
+
+# Afficher les statistiques pour CV = 0
+desc_quant_cv[["0"]]
+
+# Afficher les statistiques pour CV = 1
+desc_quant_cv[["1"]]
+
+```
+
+
+```{r}
+# ============================================================
+# Cellule 4 : Visualisation descriptive selon CV
+# ============================================================
+
+# Variables quantitatives
+vars_quant <- c("IMC", "Age", "Tabac", "PAS", "LDL", "Adiposite")
+
+# Organisation des graphiques
+par(mfrow = c(2, 3))
+
+# Boxplots des variables quantitatives selon CV
+for (v in vars_quant) {
+  boxplot(
+    df_model[[v]] ~ df_model$CV_factor,
+    main = paste(v, "selon CV"),
+    xlab = "Statut cardio-vasculaire",
+    ylab = v
+  )
+}
+
+# Revenir à un seul graphique par fenêtre
+par(mfrow = c(1, 1))
+```
+
+
+
+```{r}
+# ============================================================
+# Cellule 5 : Corrélations entre variables quantitatives
+# ============================================================
+
+# Variables quantitatives
+vars_quant <- c("IMC", "Age", "Tabac", "PAS", "LDL", "Adiposite")
+
+# Matrice de corrélation
+cor_matrix <- cor(df_model[, vars_quant])
+
+# Affichage arrondi
+round(cor_matrix, 3)
+
+# Visualisation simple de la matrice de corrélation
+pairs(
+  df_model[, vars_quant],
+  main = "Nuages de points entre variables quantitatives"
+)
+```
+
+
+```{r}
+# ============================================================
+# Cellule 6  : Split stratifié contrôlé
+# Objectif : garder des proportions CV proches entre base complète, train et test
+# ============================================================
+
+library(caret)
+
+# Proportion de référence dans la base complète
+prop_ref <- prop.table(table(df_model$CV))
+
+# Fonction pour mesurer l'écart entre les proportions train/test et la base complète
+score_split <- function(seed) {
+  set.seed(seed)
+  
+  idx <- createDataPartition(
+    df_model$CV,
+    p = 0.80,
+    list = FALSE
+  )
+  
+  train_tmp <- df_model[idx, ]
+  test_tmp  <- df_model[-idx, ]
+  
+  prop_train <- prop.table(table(train_tmp$CV))
+  prop_test  <- prop.table(table(test_tmp$CV))
+  
+  # Score = somme des écarts absolus aux proportions de référence
+  score <- sum(abs(prop_train - prop_ref)) + sum(abs(prop_test - prop_ref))
+  
+  return(score)
+}
+
+# Tester plusieurs graines
+seeds <- 1:1000
+scores <- sapply(seeds, score_split)
+
+# Meilleure graine
+best_seed <- seeds[which.min(scores)]
+best_seed
+
+# Refaire le split avec la meilleure graine
+set.seed(best_seed)
+
+index_train <- createDataPartition(
+  df_model$CV,
+  p = 0.80,
+  list = FALSE
+)
+
+train <- df_model[index_train, ]
+test  <- df_model[-index_train, ]
+
+# Vérification finale
+dim(train)
+dim(test)
+
+round(prop.table(table(df_model$CV)) * 100, 2)
+round(prop.table(table(train$CV)) * 100, 2)
+round(prop.table(table(test$CV)) * 100, 2)
+
+table(train$CV)
+table(test$CV)
+```
+
+
+
+
+```{r}
+
+# ============================================================
+# Cellule 7 : Modèle logistique complet sur la base d'apprentissage
+# ============================================================
+
+modele_complet <- glm(
+  CV ~ IMC + Age + AtcdFam + Tabac + PAS + LDL + Adiposite,
+  data = train,
+  family = binomial(link = "logit")
+)
+
+summary(modele_complet)
+
+AIC(modele_complet)
+
+modele_complet$null.deviance
+modele_complet$deviance
+
+modele_complet$df.null
+modele_complet$df.residual
+```
+
+
+
+```{r}
+# ============================================================
+# Cellule 8 : Odds ratios du modèle complet
+# ============================================================
+
+# Coefficients estimés
+coef_modele <- coef(modele_complet)
+
+# Odds ratios
+OR <- exp(coef_modele)
+
+# Intervalles de confiance des coefficients
+IC_beta <- confint(modele_complet)
+
+# Intervalles de confiance des odds ratios
+IC_OR <- exp(IC_beta)
+
+# Tableau synthétique
+resultats_OR <- data.frame(
+  Coefficient = round(coef_modele, 4),
+  Odds_Ratio = round(OR, 4),
+  IC_OR_bas = round(IC_OR[, 1], 4),
+  IC_OR_haut = round(IC_OR[, 2], 4)
+)
+
+# Affichage du tableau
+resultats_OR
+```
+
+
+```{r}
+
+# ============================================================
+# Cellule 9 corrigée : Diagnostic de multicolinéarité
+# ============================================================
+
+# Installer le package car si nécessaire
+# install.packages("car")
+
+library(car)
+
+# Calcul du VIF pour le modèle complet
+vif_modele_complet <- vif(modele_complet)
+
+# Affichage des VIF
+vif_modele_complet
+
+```
+
+```{r}
+# ============================================================
+# Cellule 10 : Comparaison des modèles candidats
+# ============================================================
+
+# Modèle sans IMC
+modele_sans_imc <- glm(
+  CV ~ Age + AtcdFam + Tabac + PAS + LDL + Adiposite,
+  data = train,
+  family = binomial(link = "logit")
+)
+
+# Modèle sans Adiposite
+modele_sans_adiposite <- glm(
+  CV ~ IMC + Age + AtcdFam + Tabac + PAS + LDL,
+  data = train,
+  family = binomial(link = "logit")
+)
+
+# Modèle sans IMC ni Adiposite
+modele_sans_corpulence <- glm(
+  CV ~ Age + AtcdFam + Tabac + PAS + LDL,
+  data = train,
+  family = binomial(link = "logit")
+)
+
+# Modèle réduit avec les variables significatives du modèle complet
+modele_reduit <- glm(
+  CV ~ Age + AtcdFam + Tabac + LDL,
+  data = train,
+  family = binomial(link = "logit")
+)
+
+# Comparaison par AIC
+AIC(
+  modele_complet,
+  modele_sans_imc,
+  modele_sans_adiposite,
+  modele_sans_corpulence,
+  modele_reduit
+)
+
+# Comparaison par BIC
+BIC(
+  modele_complet,
+  modele_sans_imc,
+  modele_sans_adiposite,
+  modele_sans_corpulence,
+  modele_reduit
+)
+
+# Test du rapport de vraisemblance : modèle réduit vs modèle complet
+anova(modele_reduit, modele_complet, test = "Chisq")
+
+```
+
+```{r}
+# ============================================================
+# Cellule 11 : Résumé et odds ratios du modèle retenu
+# ============================================================
+
+# Résumé du modèle retenu
+summary(modele_reduit)
+
+# Extraction des coefficients du résumé
+coef_table <- summary(modele_reduit)$coefficients
+
+# Coefficients estimés
+coef_reduit <- coef(modele_reduit)
+
+# Odds ratios
+OR_reduit <- exp(coef_reduit)
+
+# Intervalles de confiance de Wald pour les coefficients
+IC_beta_reduit <- confint.default(modele_reduit)
+
+# Intervalles de confiance des odds ratios
+IC_OR_reduit <- exp(IC_beta_reduit)
+
+# Tableau synthétique
+resultats_reduit <- data.frame(
+  Coefficient = coef_reduit,
+  Std_Error = coef_table[, "Std. Error"],
+  z_value = coef_table[, "z value"],
+  p_value = coef_table[, "Pr(>|z|)"],
+  Odds_Ratio = OR_reduit,
+  IC_OR_bas = IC_OR_reduit[, 1],
+  IC_OR_haut = IC_OR_reduit[, 2]
+)
+
+# Affichage arrondi
+round(resultats_reduit, 4)
+
+
+```
+
+ 
+
+
+```{r}
+# ============================================================
+# Cellule 12 : Test global et pseudo-R2 du modèle retenu
+# ============================================================
+
+# Modèle nul : seulement la constante
+modele_nul <- glm(
+  CV ~ 1,
+  data = train,
+  family = binomial(link = "logit")
+)
+
+# Test du rapport de vraisemblance : modèle nul vs modèle retenu
+anova(modele_nul, modele_reduit, test = "Chisq")
+
+# Déviance du modèle nul
+D0 <- modele_reduit$null.deviance
+
+# Déviance du modèle retenu
+D1 <- modele_reduit$deviance
+
+# Pseudo-R2 de McFadden basé sur les déviances
+pseudo_R2 <- (D0 - D1) / D0
+
+# Affichage des indicateurs
+D0
+D1
+pseudo_R2
+
+```
+```{r}
+# ============================================================
+# Cellule 13 : Test d'adéquation d'Hosmer-Lemeshow
+# ============================================================
+
+
+library(ResourceSelection)
+
+# Probabilités ajustées sur l'échantillon d'apprentissage
+proba_train <- fitted(modele_reduit)
+
+# Test d'Hosmer-Lemeshow avec 10 groupes
+hoslem_test <- hoslem.test(
+  train$CV,
+  proba_train,
+  g = 10
+)
+
+# Affichage du test
+hoslem_test
+```
+
+
+
+```{r}
+# ============================================================
+# Cellule 14 : Analyse numérique des résidus et points influents
+# ============================================================
+
+# Résidus de Pearson
+res_pearson <- residuals(modele_reduit, type = "pearson")
+
+# Résidus de déviance
+res_deviance <- residuals(modele_reduit, type = "deviance")
+
+# Résidus studentisés
+res_student <- rstandard(modele_reduit, type = "pearson")
+
+# Effets leviers
+leviers <- hatvalues(modele_reduit)
+
+# Distance de Cook
+cook <- cooks.distance(modele_reduit)
+
+# Nombre de paramètres estimés, intercept inclus
+k <- length(coef(modele_reduit))
+
+# Seuils usuels
+seuil_residu <- 2
+seuil_levier <- 2 * k / nrow(train)
+seuil_cook <- 4 / nrow(train)
+
+# Tableau de diagnostic
+diagnostic_residus <- data.frame(
+  Observation = 1:nrow(train),
+  CV = train$CV,
+  Proba_estimee = fitted(modele_reduit),
+  Res_Pearson = res_pearson,
+  Res_Deviance = res_deviance,
+  Res_Student = res_student,
+  Levier = leviers,
+  Cook = cook
+)
+
+# Résumé des résidus
+summary(diagnostic_residus[, c("Proba_estimee", "Res_Pearson", "Res_Deviance", "Res_Student", "Levier", "Cook")])
+
+# Nombre d'observations potentiellement atypiques
+sum(abs(res_student) > seuil_residu)
+sum(leviers > seuil_levier)
+sum(cook > seuil_cook)
+
+# Afficher les seuils utilisés
+seuil_residu
+seuil_levier
+seuil_cook
+
+# Les 10 observations avec les plus grands résidus studentisés en valeur absolue
+head(
+  diagnostic_residus[order(abs(diagnostic_residus$Res_Student), decreasing = TRUE), ],
+  10
+)
+
+# Les 10 observations avec les plus grandes distances de Cook
+head(
+  diagnostic_residus[order(diagnostic_residus$Cook, decreasing = TRUE), ],
+  10
+)
+```
+
+
+```{r}
+# ============================================================
+# Cellule 15 : Inspection des observations atypiques et influentes
+# ============================================================
+
+# Indicateur des observations à surveiller
+obs_a_surveiller <- which(
+  abs(res_student) > seuil_residu |
+    leviers > seuil_levier |
+    cook > seuil_cook
+)
+
+# Nombre total d'observations à surveiller
+length(obs_a_surveiller)
+
+# Tableau détaillé : variables explicatives + diagnostics
+profil_obs_surveiller <- data.frame(
+  Observation_train = obs_a_surveiller,
+  train[obs_a_surveiller, c("CV", "Age", "AtcdFam", "Tabac", "LDL", "IMC", "PAS", "Adiposite")],
+  Proba_estimee = fitted(modele_reduit)[obs_a_surveiller],
+  Res_Student = res_student[obs_a_surveiller],
+  Levier = leviers[obs_a_surveiller],
+  Cook = cook[obs_a_surveiller]
+)
+
+# Trier par distance de Cook décroissante
+profil_obs_surveiller <- profil_obs_surveiller[
+  order(profil_obs_surveiller$Cook, decreasing = TRUE),
+]
+
+# Afficher les observations à surveiller
+profil_obs_surveiller
+
+# Résumé des profils des observations surveillées
+summary(profil_obs_surveiller)
+
+```
+
+
+
+```{r}
+# ============================================================
+# Cellule 16 : Analyse graphique des résidus du modèle retenu
+# ============================================================
+
+# Organisation des graphiques
+par(mfrow = c(2, 2))
+
+# 1. Résidus de déviance en fonction des probabilités ajustées
+plot(
+  fitted(modele_reduit),
+  residuals(modele_reduit, type = "deviance"),
+  xlab = "Probabilités ajustées",
+  ylab = "Résidus de déviance",
+  main = "Résidus de déviance vs probabilités ajustées"
+)
+abline(h = 0, lty = 2)
+abline(h = c(-2, 2), lty = 3)
+
+# 2. Résidus studentisés en fonction des probabilités ajustées
+plot(
+  fitted(modele_reduit),
+  rstandard(modele_reduit, type = "pearson"),
+  xlab = "Probabilités ajustées",
+  ylab = "Résidus studentisés",
+  main = "Résidus studentisés vs probabilités ajustées"
+)
+abline(h = 0, lty = 2)
+abline(h = c(-2, 2), lty = 3)
+
+# 3. Effets leviers
+plot(
+  hatvalues(modele_reduit),
+  type = "h",
+  xlab = "Observation",
+  ylab = "Levier",
+  main = "Effets leviers"
+)
+abline(h = seuil_levier, lty = 2)
+
+# 4. Distance de Cook
+plot(
+  cooks.distance(modele_reduit),
+  type = "h",
+  xlab = "Observation",
+  ylab = "Distance de Cook",
+  main = "Distance de Cook"
+)
+abline(h = seuil_cook, lty = 2)
+
+# Retour à un seul graphique
+par(mfrow = c(1, 1))
+```
+
+
+```{r}
+# ============================================================
+# Cellule 17 : Validation test - matrice de confusion
+# ============================================================
+
+# Probabilités prédites sur l'échantillon de validation
+proba_test <- predict(
+  modele_reduit,
+  newdata = test,
+  type = "response"
+)
+
+# Classification avec seuil 0.5
+pred_test <- ifelse(proba_test >= 0.5, 1, 0)
+
+# Passage en facteur pour comparaison lisible
+pred_test_factor <- factor(
+  pred_test,
+  levels = c(0, 1),
+  labels = c("Absence", "Presence")
+)
+
+obs_test_factor <- test$CV_factor
+
+# Matrice de confusion brute
+mat_conf <- table(
+  Observe = obs_test_factor,
+  Predite = pred_test_factor
+)
+
+mat_conf
+
+# Indicateurs manuels
+VP <- sum(pred_test == 1 & test$CV == 1)
+VN <- sum(pred_test == 0 & test$CV == 0)
+FP <- sum(pred_test == 1 & test$CV == 0)
+FN <- sum(pred_test == 0 & test$CV == 1)
+
+accuracy <- (VP + VN) / (VP + VN + FP + FN)
+sensibilite <- VP / (VP + FN)
+specificite <- VN / (VN + FP)
+precision <- VP / (VP + FP)
+
+indicateurs_confusion <- data.frame(
+  VP = VP,
+  VN = VN,
+  FP = FP,
+  FN = FN,
+  Accuracy = round(accuracy, 4),
+  Sensibilite = round(sensibilite, 4),
+  Specificite = round(specificite, 4),
+  Precision = round(precision, 4)
+)
+
+indicateurs_confusion
+
+# Distribution des probabilités prédites
+summary(proba_test)
+
+# Distribution des classes prédites
+table(pred_test_factor)
+
+```
+
+```{r}
+# ============================================================
+# Cellule 18 : Courbe ROC et AUC sur l'échantillon test
+# ============================================================
+
+# Installer le package si nécessaire
+if (!requireNamespace("pROC", quietly = TRUE)) {
+  install.packages("pROC")
+}
+
+library(pROC)
+
+# Courbe ROC sur les probabilités prédites du test
+roc_test <- roc(
+  response = test$CV,
+  predictor = proba_test,
+  levels = c(0, 1),
+  direction = "<"
+)
+
+# AUC
+auc_test <- auc(roc_test)
+auc_test
+
+# Tracé de la courbe ROC
+plot(
+  roc_test,
+  main = "Courbe ROC du modèle logistique retenu",
+  legacy.axes = TRUE
+)
+
+# Ajouter la diagonale du hasard
+abline(a = 0, b = 1, lty = 2)
+
+# Afficher l'AUC sur le graphique
+text(
+  x = 0.6,
+  y = 0.2,
+  labels = paste("AUC =", round(auc_test, 3))
+)
+
+```
+```{r}
+# ============================================================
+# Cellule 19 : Seuil optimal ROC et nouvelle matrice de confusion
+# ============================================================
+
+# Seuil optimal selon l'indice de Youden :
+# Youden = Sensibilité + Spécificité - 1
+seuil_opt_infos <- coords(
+  roc_test,
+  x = "best",
+  best.method = "youden",
+  ret = c("threshold", "sensitivity", "specificity"),
+  transpose = FALSE
+)
+
+seuil_opt_infos
+
+# Extraire le seuil optimal
+seuil_opt <- seuil_opt_infos$threshold[1]
+seuil_opt
+
+# Classification avec le seuil optimal
+pred_test_opt <- ifelse(proba_test >= seuil_opt, 1, 0)
+
+# Matrice de confusion avec seuil optimal
+pred_test_opt_factor <- factor(
+  pred_test_opt,
+  levels = c(0, 1),
+  labels = c("Absence", "Presence")
+)
+
+mat_conf_opt <- table(
+  Observe = obs_test_factor,
+  Predite = pred_test_opt_factor
+)
+
+mat_conf_opt
+
+# Indicateurs avec seuil optimal
+VP_opt <- sum(pred_test_opt == 1 & test$CV == 1)
+VN_opt <- sum(pred_test_opt == 0 & test$CV == 0)
+FP_opt <- sum(pred_test_opt == 1 & test$CV == 0)
+FN_opt <- sum(pred_test_opt == 0 & test$CV == 1)
+
+accuracy_opt <- (VP_opt + VN_opt) / (VP_opt + VN_opt + FP_opt + FN_opt)
+sensibilite_opt <- VP_opt / (VP_opt + FN_opt)
+specificite_opt <- VN_opt / (VN_opt + FP_opt)
+precision_opt <- VP_opt / (VP_opt + FP_opt)
+
+indicateurs_confusion_opt <- data.frame(
+  Seuil = round(seuil_opt, 4),
+  VP = VP_opt,
+  VN = VN_opt,
+  FP = FP_opt,
+  FN = FN_opt,
+  Accuracy = round(accuracy_opt, 4),
+  Sensibilite = round(sensibilite_opt, 4),
+  Specificite = round(specificite_opt, 4),
+  Precision = round(precision_opt, 4)
+)
+
+indicateurs_confusion_opt
+
+```
+
+
+
+```{r}
+# ============================================================
+# Cellule 20 : Comparaison des performances selon le seuil choisi
+# ============================================================
+
+comparaison_seuils <- data.frame(
+  Seuil = c(0.5, seuil_opt),
+  VP = c(VP, VP_opt),
+  VN = c(VN, VN_opt),
+  FP = c(FP, FP_opt),
+  FN = c(FN, FN_opt),
+  Accuracy = c(accuracy, accuracy_opt),
+  Sensibilite = c(sensibilite, sensibilite_opt),
+  Specificite = c(specificite, specificite_opt),
+  Precision = c(precision, precision_opt)
+)
+
+# Arrondir les indicateurs numériques
+comparaison_seuils$Seuil <- round(comparaison_seuils$Seuil, 4)
+comparaison_seuils$Accuracy <- round(comparaison_seuils$Accuracy, 4)
+comparaison_seuils$Sensibilite <- round(comparaison_seuils$Sensibilite, 4)
+comparaison_seuils$Specificite <- round(comparaison_seuils$Specificite, 4)
+comparaison_seuils$Precision <- round(comparaison_seuils$Precision, 4)
+
+# Afficher le tableau
+comparaison_seuils
+
+```
+
+
+```{r}
+# ============================================================
+# Cellule 21 : Courbe ROC avec seuil optimal indiqué
+# ============================================================
+
+
+# Coordonnées manuelles du seuil optimal à partir de la matrice de confusion
+fpr_opt <- FP_opt / (FP_opt + VN_opt)   # 1 - spécificité
+tpr_opt <- VP_opt / (VP_opt + FN_opt)   # sensibilité
+
+fpr_opt
+tpr_opt
+
+# Tracé de la courbe ROC
+plot(
+  roc_test,
+  main = "Courbe ROC du modèle logistique retenu",
+  legacy.axes = TRUE,
+  print.auc = FALSE
+)
+
+# Diagonale du hasard
+abline(a = 0, b = 1, lty = 2)
+
+# Point optimal
+points(
+  x = fpr_opt,
+  y = tpr_opt,
+  pch = 19,
+  cex = 1.4
+)
+
+# Texte AUC et seuil
+text(
+  x = 0.60,
+  y = 0.20,
+  labels = paste("AUC =", round(auc_test, 3))
+)
+
+text(
+  x = 0.60,
+  y = 0.12,
+  labels = paste("Seuil optimal =", round(seuil_opt, 3))
+)
+
+```
+
+```{r}
+# ============================================================
+# Cellule 22 : Modèle probit et comparaison avec le modèle logit
+# ============================================================
+
+# Modèle probit avec les mêmes variables que le modèle logit retenu
+modele_probit <- glm(
+  CV ~ Age + AtcdFam + Tabac + LDL,
+  data = train,
+  family = binomial(link = "probit")
+)
+
+# Résumé du modèle probit
+summary(modele_probit)
+
+# Comparaison AIC / BIC / Déviance résiduelle
+comparaison_logit_probit <- data.frame(
+  Modele = c("Logit", "Probit"),
+  AIC = c(AIC(modele_reduit), AIC(modele_probit)),
+  BIC = c(BIC(modele_reduit), BIC(modele_probit)),
+  Deviance_residuelle = c(modele_reduit$deviance, modele_probit$deviance),
+  Df_residuel = c(modele_reduit$df.residual, modele_probit$df.residual)
+)
+
+comparaison_logit_probit
+
+# Probabilités prédites par le modèle probit sur l'échantillon test
+proba_test_probit <- predict(
+  modele_probit,
+  newdata = test,
+  type = "response"
+)
+
+# AUC du modèle probit sur l'échantillon test
+roc_test_probit <- roc(
+  response = test$CV,
+  predictor = proba_test_probit,
+  levels = c(0, 1),
+  direction = "<"
+)
+
+auc_probit <- auc(roc_test_probit)
+
+# Comparaison des AUC test
+comparaison_auc <- data.frame(
+  Modele = c("Logit", "Probit"),
+  AUC_test = c(as.numeric(auc_test), as.numeric(auc_probit))
+)
+
+comparaison_auc
+```
+```{r}
+# ============================================================
+# Cellule 23 : Performance de classification du modèle probit
+# ============================================================
+
+# Seuil optimal du modèle probit selon l'indice de Youden
+seuil_opt_probit_infos <- coords(
+  roc_test_probit,
+  x = "best",
+  best.method = "youden",
+  ret = c("threshold", "sensitivity", "specificity"),
+  transpose = FALSE
+)
+
+seuil_opt_probit_infos
+
+# Extraire le seuil optimal probit
+seuil_opt_probit <- seuil_opt_probit_infos$threshold[1]
+
+# Classification probit avec seuil optimal
+pred_test_probit_opt <- ifelse(proba_test_probit >= seuil_opt_probit, 1, 0)
+
+# Matrice de confusion probit
+pred_test_probit_opt_factor <- factor(
+  pred_test_probit_opt,
+  levels = c(0, 1),
+  labels = c("Absence", "Presence")
+)
+
+mat_conf_probit_opt <- table(
+  Observe = obs_test_factor,
+  Predite = pred_test_probit_opt_factor
+)
+
+mat_conf_probit_opt
+
+# Indicateurs probit
+VP_probit <- sum(pred_test_probit_opt == 1 & test$CV == 1)
+VN_probit <- sum(pred_test_probit_opt == 0 & test$CV == 0)
+FP_probit <- sum(pred_test_probit_opt == 1 & test$CV == 0)
+FN_probit <- sum(pred_test_probit_opt == 0 & test$CV == 1)
+
+accuracy_probit <- (VP_probit + VN_probit) / (VP_probit + VN_probit + FP_probit + FN_probit)
+sensibilite_probit <- VP_probit / (VP_probit + FN_probit)
+specificite_probit <- VN_probit / (VN_probit + FP_probit)
+precision_probit <- VP_probit / (VP_probit + FP_probit)
+
+# Comparaison logit optimal vs probit optimal
+comparaison_logit_probit_perf <- data.frame(
+  Modele = c("Logit", "Probit"),
+  Seuil = c(seuil_opt, seuil_opt_probit),
+  AUC_test = c(as.numeric(auc_test), as.numeric(auc_probit)),
+  VP = c(VP_opt, VP_probit),
+  VN = c(VN_opt, VN_probit),
+  FP = c(FP_opt, FP_probit),
+  FN = c(FN_opt, FN_probit),
+  Accuracy = c(accuracy_opt, accuracy_probit),
+  Sensibilite = c(sensibilite_opt, sensibilite_probit),
+  Specificite = c(specificite_opt, specificite_probit),
+  Precision = c(precision_opt, precision_probit)
+)
+
+# Affichage arrondi
+comparaison_logit_probit_perf[, c("Seuil", "AUC_test", "Accuracy", "Sensibilite", "Specificite", "Precision")] <-
+  round(comparaison_logit_probit_perf[, c("Seuil", "AUC_test", "Accuracy", "Sensibilite", "Specificite", "Precision")], 4)
+
+comparaison_logit_probit_perf
+```
+```{r}
+# ============================================================
+# Cellule 24 : Modèle complementary log-log et comparaison
+# ============================================================
+
+# Modèle complementary log-log avec les mêmes variables
+modele_cloglog <- glm(
+  CV ~ Age + AtcdFam + Tabac + LDL,
+  data = train,
+  family = binomial(link = "cloglog")
+)
+
+# Résumé du modèle cloglog
+summary(modele_cloglog)
+
+# Comparaison AIC / BIC / Déviance résiduelle
+comparaison_liens <- data.frame(
+  Modele = c("Logit", "Probit", "Cloglog"),
+  AIC = c(AIC(modele_reduit), AIC(modele_probit), AIC(modele_cloglog)),
+  BIC = c(BIC(modele_reduit), BIC(modele_probit), BIC(modele_cloglog)),
+  Deviance_residuelle = c(
+    modele_reduit$deviance,
+    modele_probit$deviance,
+    modele_cloglog$deviance
+  ),
+  Df_residuel = c(
+    modele_reduit$df.residual,
+    modele_probit$df.residual,
+    modele_cloglog$df.residual
+  )
+)
+
+comparaison_liens
+
+# Probabilités prédites par le modèle cloglog sur test
+proba_test_cloglog <- predict(
+  modele_cloglog,
+  newdata = test,
+  type = "response"
+)
+
+# Courbe ROC et AUC du cloglog
+roc_test_cloglog <- roc(
+  response = test$CV,
+  predictor = proba_test_cloglog,
+  levels = c(0, 1),
+  direction = "<"
+)
+
+auc_cloglog <- auc(roc_test_cloglog)
+
+# Comparaison des AUC test
+comparaison_auc_liens <- data.frame(
+  Modele = c("Logit", "Probit", "Cloglog"),
+  AUC_test = c(
+    as.numeric(auc_test),
+    as.numeric(auc_probit),
+    as.numeric(auc_cloglog)
+  )
+)
+
+comparaison_auc_liens
+```
+```{r}
+# ============================================================
+# Cellule 25 : Performance de classification du modèle cloglog
+# ============================================================
+
+# Seuil optimal du modèle cloglog selon l'indice de Youden
+seuil_opt_cloglog_infos <- coords(
+  roc_test_cloglog,
+  x = "best",
+  best.method = "youden",
+  ret = c("threshold", "sensitivity", "specificity"),
+  transpose = FALSE
+)
+
+seuil_opt_cloglog_infos
+
+# Extraire le seuil optimal cloglog
+seuil_opt_cloglog <- seuil_opt_cloglog_infos$threshold[1]
+
+# Classification cloglog avec seuil optimal
+pred_test_cloglog_opt <- ifelse(proba_test_cloglog >= seuil_opt_cloglog, 1, 0)
+
+# Matrice de confusion cloglog
+pred_test_cloglog_opt_factor <- factor(
+  pred_test_cloglog_opt,
+  levels = c(0, 1),
+  labels = c("Absence", "Presence")
+)
+
+mat_conf_cloglog_opt <- table(
+  Observe = obs_test_factor,
+  Predite = pred_test_cloglog_opt_factor
+)
+
+mat_conf_cloglog_opt
+
+# Indicateurs cloglog
+VP_cloglog <- sum(pred_test_cloglog_opt == 1 & test$CV == 1)
+VN_cloglog <- sum(pred_test_cloglog_opt == 0 & test$CV == 0)
+FP_cloglog <- sum(pred_test_cloglog_opt == 1 & test$CV == 0)
+FN_cloglog <- sum(pred_test_cloglog_opt == 0 & test$CV == 1)
+
+accuracy_cloglog <- (VP_cloglog + VN_cloglog) / (VP_cloglog + VN_cloglog + FP_cloglog + FN_cloglog)
+sensibilite_cloglog <- VP_cloglog / (VP_cloglog + FN_cloglog)
+specificite_cloglog <- VN_cloglog / (VN_cloglog + FP_cloglog)
+precision_cloglog <- VP_cloglog / (VP_cloglog + FP_cloglog)
+
+# Comparaison finale des trois liens avec seuil optimal
+comparaison_liens_perf <- data.frame(
+  Modele = c("Logit", "Probit", "Cloglog"),
+  Seuil = c(seuil_opt, seuil_opt_probit, seuil_opt_cloglog),
+  AIC = c(AIC(modele_reduit), AIC(modele_probit), AIC(modele_cloglog)),
+  BIC = c(BIC(modele_reduit), BIC(modele_probit), BIC(modele_cloglog)),
+  AUC_test = c(as.numeric(auc_test), as.numeric(auc_probit), as.numeric(auc_cloglog)),
+  VP = c(VP_opt, VP_probit, VP_cloglog),
+  VN = c(VN_opt, VN_probit, VN_cloglog),
+  FP = c(FP_opt, FP_probit, FP_cloglog),
+  FN = c(FN_opt, FN_probit, FN_cloglog),
+  Accuracy = c(accuracy_opt, accuracy_probit, accuracy_cloglog),
+  Sensibilite = c(sensibilite_opt, sensibilite_probit, sensibilite_cloglog),
+  Specificite = c(specificite_opt, specificite_probit, specificite_cloglog),
+  Precision = c(precision_opt, precision_probit, precision_cloglog)
+)
+
+# Arrondir les colonnes numériques
+comparaison_liens_perf[, c("Seuil", "AIC", "BIC", "AUC_test", "Accuracy", "Sensibilite", "Specificite", "Precision")] <-
+  round(comparaison_liens_perf[, c("Seuil", "AIC", "BIC", "AUC_test", "Accuracy", "Sensibilite", "Specificite", "Precision")], 4)
+
+comparaison_liens_perf
+```
+```{r}
+# ============================================================
+# Cellule 26 : Adéquation globale du modèle cloglog
+# ============================================================
+
+# Probabilités ajustées sur train pour le modèle cloglog
+proba_train_cloglog <- fitted(modele_cloglog)
+
+# Test d'Hosmer-Lemeshow pour le cloglog
+hoslem_cloglog <- hoslem.test(
+  train$CV,
+  proba_train_cloglog,
+  g = 10
+)
+
+hoslem_cloglog
+
+# Modèle nul avec lien cloglog
+modele_nul_cloglog <- glm(
+  CV ~ 1,
+  data = train,
+  family = binomial(link = "cloglog")
+)
+
+# Test global : modèle nul cloglog vs modèle cloglog retenu
+anova(modele_nul_cloglog, modele_cloglog, test = "Chisq")
+
+# Pseudo-R2 du modèle cloglog
+D0_cloglog <- modele_cloglog$null.deviance
+D1_cloglog <- modele_cloglog$deviance
+pseudo_R2_cloglog <- (D0_cloglog - D1_cloglog) / D0_cloglog
+
+D0_cloglog
+D1_cloglog
+pseudo_R2_cloglog
+```
+```{r}
+# ============================================================
+# Cellule 27 : Diagnostic numérique des résidus du modèle cloglog
+# ============================================================
+
+# Résidus de Pearson
+res_pearson_cloglog <- residuals(modele_cloglog, type = "pearson")
+
+# Résidus de déviance
+res_deviance_cloglog <- residuals(modele_cloglog, type = "deviance")
+
+# Résidus studentisés
+res_student_cloglog <- rstandard(modele_cloglog, type = "pearson")
+
+# Effets leviers
+leviers_cloglog <- hatvalues(modele_cloglog)
+
+# Distance de Cook
+cook_cloglog <- cooks.distance(modele_cloglog)
+
+# Nombre de paramètres estimés, intercept inclus
+k_cloglog <- length(coef(modele_cloglog))
+
+# Seuils usuels
+seuil_residu_cloglog <- 2
+seuil_levier_cloglog <- 2 * k_cloglog / nrow(train)
+seuil_cook_cloglog <- 4 / nrow(train)
+
+# Tableau de diagnostic
+diagnostic_cloglog <- data.frame(
+  Observation = 1:nrow(train),
+  CV = train$CV,
+  Proba_estimee = fitted(modele_cloglog),
+  Res_Pearson = res_pearson_cloglog,
+  Res_Deviance = res_deviance_cloglog,
+  Res_Student = res_student_cloglog,
+  Levier = leviers_cloglog,
+  Cook = cook_cloglog
+)
+
+# Résumé des diagnostics
+summary(diagnostic_cloglog[, c(
+  "Proba_estimee",
+  "Res_Pearson",
+  "Res_Deviance",
+  "Res_Student",
+  "Levier",
+  "Cook"
+)])
+
+# Nombre d'observations potentiellement atypiques
+sum(abs(res_student_cloglog) > seuil_residu_cloglog)
+sum(leviers_cloglog > seuil_levier_cloglog)
+sum(cook_cloglog > seuil_cook_cloglog)
+
+# Afficher les seuils
+seuil_residu_cloglog
+seuil_levier_cloglog
+seuil_cook_cloglog
+
+# Les 10 observations avec plus grands résidus studentisés
+head(
+  diagnostic_cloglog[order(abs(diagnostic_cloglog$Res_Student), decreasing = TRUE), ],
+  10
+)
+
+# Les 10 observations avec plus grandes distances de Cook
+head(
+  diagnostic_cloglog[order(diagnostic_cloglog$Cook, decreasing = TRUE), ],
+  10
+)
+```
+```{r}
+# ============================================================
+# Cellule 28 : Analyse graphique des résidus du modèle cloglog
+# ============================================================
+
+# Organisation des graphiques
+par(mfrow = c(2, 2))
+
+# 1. Résidus de déviance en fonction des probabilités ajustées
+plot(
+  fitted(modele_cloglog),
+  residuals(modele_cloglog, type = "deviance"),
+  xlab = "Probabilités ajustées",
+  ylab = "Résidus de déviance",
+  main = "Cloglog : résidus de déviance"
+)
+abline(h = 0, lty = 2)
+abline(h = c(-2, 2), lty = 3)
+
+# 2. Résidus studentisés en fonction des probabilités ajustées
+plot(
+  fitted(modele_cloglog),
+  rstandard(modele_cloglog, type = "pearson"),
+  xlab = "Probabilités ajustées",
+  ylab = "Résidus studentisés",
+  main = "Cloglog : résidus studentisés"
+)
+abline(h = 0, lty = 2)
+abline(h = c(-2, 2), lty = 3)
+
+# 3. Effets leviers
+plot(
+  hatvalues(modele_cloglog),
+  type = "h",
+  xlab = "Observation",
+  ylab = "Levier",
+  main = "Cloglog : effets leviers"
+)
+abline(h = seuil_levier_cloglog, lty = 2)
+
+# 4. Distance de Cook
+plot(
+  cooks.distance(modele_cloglog),
+  type = "h",
+  xlab = "Observation",
+  ylab = "Distance de Cook",
+  main = "Cloglog : distance de Cook"
+)
+abline(h = seuil_cook_cloglog, lty = 2)
+
+# Retour à un seul graphique
+par(mfrow = c(1, 1))
+```
+
